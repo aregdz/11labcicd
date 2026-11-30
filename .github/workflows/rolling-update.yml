@@ -1,0 +1,89 @@
+name: Lab 11 - Kubernetes Rolling Update
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rolling-update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Run unit tests
+        run: |
+          python3 -m pip install -r requirements.txt
+          python3 -m unittest discover -s tests -v
+      - name: Create Kubernetes test cluster with Kind
+        uses: helm/kind-action@v1.12.0
+        with:
+          cluster_name: rolling-lab11
+      - name: Build images for old and new versions
+        run: |
+          docker build --build-arg APP_VERSION=v1 -t lab11:v1 .
+          docker build --build-arg APP_VERSION=v2 -t lab11:v2 .
+          kind load docker-image lab11:v1 lab11:v2 --name rolling-lab11
+          echo "Docker images lab11:v1 and lab11:v2 loaded into Kind"
+      - name: Deploy three replicas of version v1
+        run: |
+          mkdir -p reports
+          kubectl apply -f k8s/deployment.yaml
+          kubectl rollout status deployment/lab11 --timeout=180s
+          kubectl get deployment lab11
+          kubectl get pods -l app=lab11 -o wide
+          bash scripts/smoke.sh v1
+      - name: Start rolling update to version v2 and track availability
+        shell: bash
+        run: |
+          bash scripts/monitor.sh &
+          MONITOR_PID=$!
+          sleep 2
+          kubectl set image deployment/lab11 web=lab11:v2
+          kubectl rollout status deployment/lab11 --timeout=180s
+          wait "$MONITOR_PID"
+          echo '--- Rolling update log ---'
+          tail -25 reports/rollout-monitor.log
+          echo '--- Updated replicas ---'
+          kubectl get deployments lab11
+          kubectl get pods -l app=lab11 -o wide
+          test "$(kubectl get deployment lab11 -o jsonpath='{.status.readyReplicas}')" = "3"
+          bash scripts/smoke.sh v2
+      - name: Demonstrate failed update and automatic rollback
+        shell: bash
+        run: |
+          echo "Attempt an unavailable v3 image for the failure scenario"
+          kubectl set image deployment/lab11 web=lab11:v3-missing
+          if kubectl rollout status deployment/lab11 --timeout=40s; then
+            echo "ERROR: intentionally broken update should not succeed"
+            exit 1
+          else
+            echo "ROLLING UPDATE FAILED AS EXPECTED: image lab11:v3-missing is not available"
+            kubectl rollout undo deployment/lab11
+          fi
+          kubectl rollout status deployment/lab11 --timeout=180s
+          kubectl get pods -l app=lab11 -o wide
+          test "$(kubectl get deployment lab11 -o jsonpath='{.status.readyReplicas}')" = "3"
+          bash scripts/smoke.sh v2
+          echo "ROLLBACK PASS: service restored to version v2"
+          kubectl rollout history deployment/lab11
+      - name: Save Kubernetes results
+        if: always()
+        run: |
+          mkdir -p reports
+          kubectl get deployments,pods,services -o wide > reports/kubernetes-status.txt 2>&1 || true
+          kubectl describe deployment lab11 > reports/deployment-details.txt 2>&1 || true
+          kubectl rollout history deployment/lab11 > reports/rollout-history.txt 2>&1 || true
+          kubectl get events --sort-by=.metadata.creationTimestamp > reports/events.txt 2>&1 || true
+          cp /tmp/lab11-response.json reports/health.json 2>/dev/null || true
+      - name: Upload rollout report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rolling-update-report
+          path: reports/
+          retention-days: 7
+          if-no-files-found: warn
